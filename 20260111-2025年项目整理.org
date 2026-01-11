@@ -1,0 +1,100 @@
+* 前言
+
+这是我的第一篇博客，整理 2025 年及之前学生时期开发的项目。
+
+** 网络相关
+
+*** 原型：vmessc
+
+最开始的想法是开发一个自用的代理工具，类似当时流行的 v2ray、trojan，能够替代 windows 上的 v2rayn，在 linux 上也能使用。有两个刚需：
+
+- 支持机场使用的 vmess 代理协议和 v2rayn 代理订阅协议。
+- 支持基于域名的分流规则，例如国内的域名直连、国外的域名走代理。
+
+最终开发了第一个能用的原型：[[https://github.com/vhqr0/vmessc][vmessc]]（2022.12）
+
+第一代项目基于 python asyncio 技术栈，基本上实现了所需的功能：支持 socks5 到 vmess 的代理协议转换，支持 v2rayn 协议的代理订阅管理，支持分流规则，支持从 v2ray 的域名列表数据源 domain list community 中生成分流规则。这一代项目有一个致命的缺点：网络层不支持 websocket。因为网络连接是直接用 asyncio 的读写对象表示的，而现有的 websocket 库都无法构造类似的对象。该项目最开始正常使用了一段时间，直到有一段时间查的很严，非 websocket 节点都挂掉了。这段时间只能先用 v2ray，开发了 [[https://github.com/vhqr0/v2mng][v2mng]]（2023.04）配合使用，实现订阅管理和配置生成。
+
+*** 第一代：p3
+
+在上一代项目中发现了 websocket 网络层的需求无法满足，需要定义更高层的抽象来描述异步读写的流，于是 [[https://github.com/vhqr0/python-proxy-platform][p3]]（2023.04，python-proxy-platform）诞生了。这一代项目仍使用 python asyncio 技术栈，可扩展性更高：
+
+- 输入和输出被抽象为 inbox、outbox，直连的是一种 outbox，阻塞的是一种 outbox，通过某代理节点转发的又是一种 outbox。
+- 定义了更高层的抽象：流，来描述可异步读写的网络连接。asyncio 产生的 tcp/tls 连接是流，websocket 是流，在基础流之上做数据转换的也是流，可以随意构造如 tls over vmess over ws 的嵌套流。
+- 这一代开始，vmess 代理协议支持长度头掩码。
+
+这一代第一次尝试实现 tls 1.3 协议，但最终因为结构读写的复杂度过高而放弃。到这一代为止，从流中读写结构数据的代码都是手写的，一开始实现代理协议时还好，不算复杂，但尝试实现 tls 1.3 协议时才发现手写代码的工作量太大了，而且发现有时候需要从同步流中读取，有时候需要从异步流中读取，更增加了复杂度。
+
+*** 第二代：hiolib
+
+插曲：我在北京实习时，开发了基于智能合约的数据库 [[https://github.com/vhqr0/etherdb][etherdb]]（2023.08），首次实际使用了 hylang，解决了 python 同步、异步代码需要重复编写的问题。当时，该项目使用了两个 IO 库：web3 和 mongodb，它们都同时提供了同步和异步版本的接口，对应的数据库程序也要写高度相似的同步和异步两个版本，感觉非常不爽。刚好那段时间接触了 hylang，就想到了用 hylang 的宏实现只写一遍代码，在同步和异步环境下各展开一次。
+
+基于 etherdb 的经验，我用 hylang 的宏解决了上一代项目中存在的问题，开发了 [[https://github.com/vhqr0/hiolib][hiolib]]（2023.09）：
+
+- 实现了同时生成同步、异步代码的宏。
+- 实现了 DSL 生成结构数据读写代码的宏。
+- 这一代第一次实现了 tls 1.3 协议。
+- 这一代开始，vmess 代理协议支持 aead 认证。
+
+插曲：在这段时间，我的研究生课题也需要进行网络层报文数据的处理。最开始使用 scapy 库，后面对该库感到不满，又开发了 [[https://github.com/vhqr0/yasca][yasca]]（2023.06，yet another scapy），但实现过程中又发现了和 p3 实现 tls 1.3 时一样的结构数据读写复杂度问题，在这一代项目中也通过 DSL 解决，相关代码放在 hiolib/hpacket 中，我的毕业设计开发的指纹扫描工具 [[https://github.com/vhqr0/neofp][neofp]]（2023.10）也用到了 hpacket。
+
+*** 第三代：iotools
+
+这一代开发的 [[https://github.com/vhqr0/iotools.hy][iotools]]（2024.01）是未完成的项目，主要源自对 hyrule（hylang 官方的工具库）的不满。该库只完成了三个组件：
+
+- dash :: 参考 clojure 内置函数和 dash.el 的工具库，用于代替 hyrule 荷 toolz。
+- iotools :: IO 工具库和协议实现，包括 ws、socks5 等，但不包括代理服务和管理工具本身。
+- iotools-tls13 :: tls 1.3 协议实现。
+
+*** 第四代：clj-proxy
+
+2024.06，我毕业后开始正式工作，留给自己的项目的时间就变少了。新工作的开发语言是 clojure，在工作中积累了不少感悟，就抽时间把这个轮子又造了一遍，开发了 [[https://github.com/vhqr0/clj-proxy][clj-proxy]]（2025.05）。组件有：
+
+- clj-lang-extra :: clojure 语言扩展库，主要提供了跨平台的异常、时间辍、整数转换等工具，避免其它项目再写平台相关代码。
+- clj-bytes :: 二进制数据处理库，辅助编写平台无关的二进制数据处理逻辑。
+- clj-net :: 网络数据处理库，用于处理网络层报文、地址、http 报头等网络数据。
+- clj-proxy :: 代理服务框架。
+- vmessc :: 代理工具，支持 vmess 代理协议、v2rayn 代理订阅协议、分流规则等刚需。
+
+这一代吸取了 clojure 本身的风格，不再使用宏来处理结构数据的 DSL，而是把纯数据本身当作 DSL。
+
+这一代同样实现了网络层报文处理，但使用体验上不如 python，因为 clojure 解析出的是纯数据，而 python 解析出的是类，可以加一些特殊处理。
+
+这一代存在显著的性能问题（猜测是 protocol 反射和结构数据读取时反复复制数据的问题），没有日常使用。[[https://github.com/vhqr0/clj-bytes][clj-bytes]] 本身还有一些价值，保留仓库。
+
+*** 第五代：proxy
+
+2025.07，我发现自己到了迭代了几代项目，但最终都不能用的尴尬情况。于是痛定思痛，重归 python 平台开发了极简的 [[https://github.com/vhqr0/proxy][proxy]]（2025.07），这也是最终能令我满意的一代项目。这次没有选择 hylang，因为我发现结构数据的 DSL 是通过少量原语和组合子构成的，只有在这些基础类中需要写类似的同步和异步代码，工作量不大，所以就直接上 python 了。
+
+这一代还开发了配套的 chrome 插件 [[https://github.com/vhqr0/switch-proxy][switch-proxy]]（2025.07），来代替已经不能使用的 switchy omega。
+
+** 其它项目
+
+*** etherdb
+
+- [[https://github.com/vhqr0/etherdb][etherdb]] （2023.08）:: 基于智能合约的数据库，使用 solidity 和 hylang 开发。
+- [[https://github.com/vhqr0/etherdb-ui][etherdb-ui]] （2023.08）:: 基于 react，etherdb 的操作界面。
+
+*** cloc
+
+[[https://github.com/vhqr0/cloc][cloc]]（2024.05，count lines of code），毕业后第一家公司面试时的编程题目，一个统计代码行数的工具。使用 hylang 开发，支持 tree sitter 代码解析器和自定义的 c、lisp 代码解析器。
+
+*** clj-json
+
+[[https://github.com/vhqr0/clj-json][clj-json]]（2024.05），跨平台的 json 库。官方的 clojure.data.json 和第三方的 cheshire 都只支持 jvm。
+
+*** clj-abnf
+
+[[https://github.com/vhqr0/clj-abnf][clj-abnf]]（2025.05），Augmented BNF (RFC5234) 解析库。
+
+*** m3u8dl
+
+[[https://github.com/vhqr0/m3u8dl][m3u8dl]]（2025.06），m3u8 视频下载工具。
+
+*** mini-specter
+
+[[https://github.com/vhqr0/mini-specter][mini-specter]]（2025.08），极简的 [[https://github.com/redplanetlabs/specter][specter]] 库实现。
+
+*** clj-emacs
+
+[[https://github.com/vhqr0/clj-emacs][clj-emacs]]（2025.12），emacs 工具库：处理 eld 格式、解析 elisp 包元数据、打包。

@@ -1,0 +1,87 @@
+* 前言
+
+上一篇整理了 2025 年及之前的代理项目，最后一代是 python 写的极简 proxy。之后又回到 clojure，在 JVM 上写了 [[https://github.com/vhqr0/clj-nproxy][clj-nproxy]]（2026.02）。这篇记录 2026 年底整理 clj-nproxy 时，围绕“代理方案还能怎么做”的一轮思考，以及最后落地的 [[https://github.com/vhqr0/udp2http][udp2http]]（2026.12）。
+
+* clj-nproxy 的整理
+
+clj-nproxy 的功能和前几代差不多：socks5、http、trojan、vmess 等代理协议，ws、tls 等传输层，加上按域名的分流和 vmess 订阅管理。这次整理主要是结构上的：把和代理无关的部分拆成独立的库，放在同一个仓库的不同 ns 里。
+
+- clj-bytes :: 二进制数据和结构读写。
+- clj-java-crypto :: java 加密接口的封装。
+- clj-java-http :: java.net.http 的封装，包括 websocket 和 doh-json。
+- clj-java-socket :: tcp、ssl socket 的封装。
+- clj-ws、clj-vmess、clj-tls13 :: 手写的 websocket 帧、vmess、tls 1.3 协议实现。
+
+这些库都不依赖 clj-nproxy，clj-nproxy 只保留服务接口，再用插件把各个库接进来。拆完之后，主要逻辑在库里测试，插件只测能不能跑通，代码清晰了很多。
+
+* 按连接代理还能怎么改进
+
+整理完之后，我开始想按连接代理这条路还有没有改进的空间。
+
+** ECH
+
+一开始想的是 ECH：在代理层读出 tls 的 client hello，把它加密成 ECH 再发出去。仔细看过之后发现行不通：ECH 的内层 client hello 和外层有绑定关系，必须由发起 tls 的客户端（浏览器）自己生成；代理层要改，就只能做中间人。所以 ECH 只能靠浏览器，不在 clj-nproxy 里实现。
+
+** 只加密握手的协议
+
+不过 ECH 的思路可以借过来，单独设计一个协议：
+
+- 客户端读出 tls 握手阶段的 record，加密后伪装成 ECH 发给中继；中继解密后转发给真正的目标。
+- 每个方向在第一个 application data（0x17）之前的 record 全部加密，之后直接透传。这样 tls 1.2 和 1.3 都能覆盖，真实的 client hello、server hello、证书都藏在密文里。
+- 线路上只有一层 tls，就是浏览器和目标网站之间真实的那一层，不存在 tls in tls 的特征，客户端指纹也是浏览器自己的。
+
+难点在于体积：加密必然让 client hello 变大，增量明显的话反而更容易被认出来。比较好的办法是只加密和外层不同的部分，复用外层的扩展，甚至把密文塞进浏览器本来就会发的 GREASE ECH 扩展里，让外层的大小完全不变。
+
+这个协议还停留在设想阶段，暂时没打算实现。
+
+** xhttp 和 tls in tls
+
+另一条路是 xray 的 xhttp：把代理连接拆成多个普通的 http 请求，上行用 POST，下行用流式 GET，上下行可以走不同的入口。它的灵活性很高，问题主要是 tls in tls：内层 tls 握手的包大小和时序，会透过外层显露出来。
+
+拆分请求本身并不能解决这个问题，因为上下行通常还在同一条连接上。真正起作用的，是上下行走不同的连接甚至不同的入口，加上多路复用和填充，迫使检测方做跨流的关联。只要并发量够大、请求随机分散到多个入口，单条连接实际上已经关联不上了。
+
+* 从 xhttp 到不可靠数据报
+
+继续想 xhttp 的细节时，我发现一个问题：如果上下行都拆成多条通道，再加一个全局的队列，每个代理会话就要自己处理乱序、丢失、重传和超时清理，相当于在 http 上重新实现一遍 tcp。
+
+反过来想，如果通道上传的不是可靠的字节流，而是不可靠的数据报，这些问题就都没有了：丢了就丢了，可靠性交给上层。这就是 udp 的语义。再把它和 p3 时期写的 vpn（scripts/vpn.py，tun + udp + 加密）结合起来，就得到了一个完整的方案：
+
+#+begin_example
+tun <-> tun2udp <-> udp2http <-> 若干 http 通道 <-> udp2http <-> tun2udp <-> tun
+#+end_example
+
+两端通过 tun 互通之后，在上面直接跑 trojan，clj-nproxy 照常负责按域名分流。trojan 不需要等服务端应答，每条连接比 socks5 少两个 RTT。
+
+** udp2http 的设计
+
+- 共享队列，拉取式发送 :: 所有通道共享一个发送队列，每条通道发完一个数据报才取下一个。快的通道自然传得多，卡住的通道只扣住手上那一点数据，不需要单独做负载均衡和卡住检测。
+- 通道类型 :: 按“机制 × 方向”排成一个矩阵。
+
+  | 机制           | 双工   | 上行      | 下行        |
+  |----------------+--------+-----------+-------------|
+  | websocket      | ws     | ws-up     | ws-down     |
+  | http 流式长连接 | stream | stream-up | stream-down |
+  | sse            |        |           | sse         |
+  | 短请求         |        | packet-up |             |
+
+  长连接类的通道适合 http/1.1；packet-up 每批数据一个 POST，在 http/2、http/3 上可以复用连接，应该是首选的上行方式。
+- 僵尸通道 :: 长连接都带一个固定的 channel id，重连时沿用，服务端收到相同 id 的新连接就关掉旧的；再加上 TCP_USER_TIMEOUT 和发送卡住超时。packet-up 是独立的短请求，不带 id，也不会变成僵尸。
+- 模拟 udp 的语义 :: 队列满了丢最旧的；数据报入队时带时间戳，等太久的在发送前丢弃。
+- 认证 :: 只在通道建立时检查一次 Authorization 头，而且是可选的。数据报本身不加密，安全交给通道的 tls。经过自己托管的 CDN 时，CDN 本来就持有证书，不在防护范围内。
+
+udp2http 只做“本地 udp 端口和 http 通道之间的桥”，接到 tun 上就是 vpn，接到 WireGuard 上就是 WireGuard over http。tun2udp 则是原来那个 vpn 去掉加密后剩下的部分。加密也可以作为可选项加回来：网络干净、udp 能用时，两个 tun2udp 直接加密走 udp，性能更好；需要伪装时，再换成走 udp2http。
+
+** 有没有人做过
+
+查了一下，各个部分都有人做过，但没找到组合在一起的：
+
+- MASQUE（RFC 9298、9484）:: 标准的 udp/ip over http，但一个请求就是一个隧道。
+- Turbo Tunnel :: Tor 社区提出的思路，会话和具体连接分离，载体随时可以断开替换；但可靠层做在工具内部。
+- httptunnel、meek、xhttp :: 用 POST 上行、GET 下行拆分 http 请求，传的是可靠的字节流。
+- MLVPN、glorytun、engarde :: 把一条隧道的 udp 包分散到多条链路上聚合，但链路是 udp。
+
+* 结论
+
+- 首选方案是 udp2http（vpn）+ trojan：通道是真正的 http，可以分散到多个入口，上面什么协议都能跑，代价只是 tls 的重复加密。
+- 纯代理的话，只加密握手的协议也不错：线路上只有一层 tls，没有 tls in tls 的问题。
+- 剩下的方向，比如伪造客户端和服务端的指纹、魔改 udp 协议提升性能，都是在这两套方案上做优化，不会改变整体格局，暂时没兴趣继续探索了。
